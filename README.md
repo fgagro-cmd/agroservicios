@@ -3,7 +3,7 @@
 App para el móvil Android que lleva las horas, el coste y la amortización de la maquinaria, sus mantenimientos con avisos, y los trabajos externos con maquinaria. Funciona sin conexión. Los clientes de los trabajos salen del maestro compartido de Drive (Apps › Maestros).
 
 - **Inicio:** % amortizado del parque, valor de compra, pendiente de amortizar y % de cada máquina.
-- **Máquinas:** `+ h` suma horas, el total se puede corregir, y desde aquí se dan de alta, se editan o se marcan como vendidas.
+- **Máquinas:** `+ h` apunta un parte de horas (fecha, horas y nota), que se puede corregir o borrar; el total también se puede ajustar, y desde aquí se dan de alta, se editan o se marcan como vendidas.
 - **Mantenimiento:** gastos, revisiones y mejoras (el coste se suma a la amortización), con aviso por horómetro real.
 - **Trabajos:** trabajos a terceros con importe, beneficio y cobrado/pendiente; cabecera con importe y beneficio del año. El cliente se elige del maestro.
 
@@ -30,7 +30,7 @@ Settings → Pages → rama `main`, carpeta `/ (root)`. Después abrir la direcc
 3. Implementar → Nueva implementación → tipo «Aplicación web» → Ejecutar como: **Yo** → Quién tiene acceso: **Cualquier usuario** → Implementar. Autoriza los permisos y copia la dirección (termina en `/exec`).
 4. En la app: Ajustes → Copia automática en Google Sheets → pega la dirección y la clave → «Probar y activar».
 
-La hoja es un espejo de un solo sentido: la app reescribe las pestañas Resumen, Maquinaria, Vendidas, Mantenimientos y Trabajos externos (con la columna ID cliente) en cada envío. La clave nunca se sube a GitHub: se guarda solo en el móvil y en el script de tu hoja.
+Desde la 1.4.0 la pestaña oculta `_copia` es la **copia común** de tus aparatos y de lo que apuntas por voz: la app la baja, la junta con lo suyo y la sube. Las demás pestañas son un espejo: la app reescribe las pestañas Resumen, Maquinaria, Vendidas, Mantenimientos, Horas y Trabajos externos (con la columna ID cliente) en cada envío. La clave nunca se sube a GitHub: se guarda solo en el móvil y en el script de tu hoja.
 
 ## Actualizaciones
 Al cambiar cualquier fichero, sube `VERSION` en `sw.js` para que los móviles recojan la nueva versión.
@@ -53,3 +53,19 @@ Para activarlo (una vez, en el script de la hoja de AgroServicios):
 2. En el desplegable de funciones elige **autorizarCalendario** → Ejecutar → acepta los permisos (crea el calendario «AgroServicios»).
 3. Implementar → Gestionar implementaciones → lápiz ✏ → Versión: **Nueva versión** → Implementar.
 4. En la app: Ajustes → «Sincronizar ahora». Debe poner «📅 Calendario «AgroServicios» al día».
+
+## Varios aparatos y voz (1.4.0)
+- **Otro aparato** (tablet): abre la app allí → Ajustes → Copia en Google Sheets → la misma dirección y clave que en el móvil (allí: Ajustes → «Datos para otro aparato»). Vacío, se queda con lo de la hoja.
+- Se junta al abrir, al volver, al recuperar la conexión, tras cada cambio y cada 3 minutos. Gana lo último que se cambió; las horas apuntadas en dos aparatos se suman.
+- **Partes de horas**: el total de una máquina es `h0` (lo que llevaba) más sus partes. Nada cambia en los totales al actualizar.
+- «Cómo trabaja» cada máquina (tractor, va con un tractor, va sola) está en su ficha: sirve para preguntar el tractor al dictar.
+- Lo apuntado por voz lleva 🎙.
+
+### Puerta para una IA (Muse, Claude…)
+- En `Codigo.gs`, `CLAVE_IA`: una clave solo para la IA, de 16 letras y números o más, distinta de `CLAVE`. Sin ponerla, la puerta está cerrada.
+- Petición: POST a `…/exec?clave=CLAVE_IA` con un JSON `{"accion": …}`. Acciones: `probar`, `maquinas`, `horas`, `partes`, `trabajo`, `trabajos`, `deudas`, `cobrar`, `mantenimiento`, `mantenimientos`, `tarea`, `tareas`, `terminar` y `corregir`.
+- Si algo no está claro (dos tractores, un cliente que no consta, falta el precio) no guarda y dice qué preguntar. No puede borrar, ni bajar o subir la copia, ni ver lo que costaron las máquinas.
+- Para cortarle el paso: cambia `CLAVE_IA` y publica una nueva versión.
+
+### Archivos y pruebas
+- `juntar.js`: lógica para juntar aparatos. Pruebas: `node --test test/*.test.js` y `python3 test/e2e.py` (ejecutan el `Codigo.gs` de verdad con hojas simuladas y datos inventados).

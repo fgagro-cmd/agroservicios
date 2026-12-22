@@ -2,7 +2,7 @@
 /* AgroServicios — horas, coste y amortización de la maquinaria, mantenimientos y trabajos externos.
    Todo se guarda en el propio móvil (IndexedDB) y funciona sin conexión. */
 
-const APP_VERSION = '1.3.1';
+const APP_VERSION = '1.4.0';
 const TIPOS_MANT = ['Revisión general', 'Cambio de aceite', 'Filtros', 'Reparación', 'Mejora', 'Neumáticos', 'Otros'];
 
 /* ---------- Utilidades ---------- */
@@ -60,29 +60,28 @@ async function dbSet(k, v) {
 /* ---------- Estado ---------- */
 let state;
 let saveChain = Promise.resolve();
+let prevSnap = null; // cómo estaba todo en el último guardado: sirve para ponerle hora a lo que cambia (juntar.js)
 function persist() {
-  if (state) cerrarSolas(state);
-  saveChain = saveChain.then(() => dbSet('state', state)).catch((e) => toast('No se pudo guardar en el móvil: ' + (e && e.message || e), true));
+  if (state) {
+    cerrarSolas(state); JU.recalcular(state);
+    if (prevSnap) JU.sellar(prevSnap, state, Date.now());
+    prevSnap = structuredClone(state);
+  }
+  guardarLocal();
   markDirty();
+  return saveChain;
+}
+function guardarLocal() {
+  saveChain = saveChain.then(() => dbSet('state', state)).catch((e) => toast('No se pudo guardar en el móvil: ' + (e && e.message || e), true));
   return saveChain;
 }
 /* Estado vacío: los datos de partida ya no van en el código (repositorio público).
    Se cargan desde el fichero agroservicios-maquinaria-excel.json con Ajustes → Restaurar desde fichero. */
 function emptyState() {
-  return { v: 3, settings: { avisoH: 20, lastBackup: null, mxEnlazado: false }, maquinas: [], mants: [], trabajos: [], mxPend: [], tareas: [], hechas: [] };
+  return JU.migrar({ settings: { avisoH: 20, lastBackup: null, mxEnlazado: false }, maquinas: [], mants: [], trabajos: [], partes: [], mxPend: [], tareas: [], hechas: [] });
 }
-/* v1 → v2: enlace con el maestro de clientes (mid en cada trabajo, cola de altas). No cambia ningún dato existente. */
-function migrate(s) {
-  if (!s) return s;
-  if (!Array.isArray(s.mxPend)) s.mxPend = [];
-  if (s.settings.mxEnlazado === undefined) s.settings.mxEnlazado = false;
-  for (const t of s.trabajos) if (t.mid === undefined) t.mid = '';
-  // v2 → v3: Organización (tareas pendientes y registro de hechas). No cambia nada de lo anotado.
-  if (!Array.isArray(s.tareas)) s.tareas = [];
-  if (!Array.isArray(s.hechas)) s.hechas = [];
-  s.v = 3;
-  return s;
-}
+/* Cambios de versión de los datos (v1 → v4): en juntar.js. Ninguno toca lo anotado. */
+const migrate = JU.migrar;
 const maqById = (id, st = state) => st.maquinas.find((m) => m.id === id);
 const activas = (st = state) => st.maquinas.filter((m) => !m.vendida);
 
@@ -148,13 +147,14 @@ function calcT(t) {
 function validate(st) {
   for (const m of st.maquinas) {
     if (!m.nombre) return 'Hay una máquina sin nombre';
-    for (const k of ['compra', 'residual', 'g0', 'horas', 'costeH', 'subv']) if (!isFinite(m[k]) || m[k] < 0) return `Revisa los datos de «${m.nombre}»`;
+    for (const k of ['compra', 'residual', 'g0', 'costeH', 'subv']) if (!isFinite(m[k]) || m[k] < 0) return `Revisa los datos de «${m.nombre}»`;
   }
   return null;
 }
 function commit(mutator) {
   const c = structuredClone(state);
   try { mutator(c); } catch (e) { toast(e.message, true); return false; }
+  JU.recalcular(c);
   const err = validate(c);
   if (err) { toast(err, true); return false; }
   state = c; persist(); renderAll();
@@ -162,7 +162,7 @@ function commit(mutator) {
 }
 
 /* ---------- UI ---------- */
-const ui = { tab: 'inicio', mantMaq: 'todas', oCat: 'Todas', oMaq: 'todas', oSem: 'todas', oPrio: 'Todas' };
+const ui = { tab: 'inicio', mantMaq: 'todas', oCat: 'Todas', oMaq: 'todas', oSem: 'todas', oPrio: 'Todas', parN: 8 };
 let toastTimer;
 function toast(msg, err = false) {
   const t = $('#toast'); t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
@@ -184,6 +184,7 @@ function closeSheet() {
   sheetOpen = false; sheetRoot.innerHTML = '';
   if (history.state && history.state.sheet) history.back();
 }
+const VOZ = (x) => (x && x.via === 'ia' ? ' <span title="Apuntado por voz" aria-label="apuntado por voz">🎙</span>' : '');
 const reopen = (fn) => { closeSheet(); setTimeout(fn, 40); };
 window.addEventListener('popstate', () => { if (sheetOpen) { sheetOpen = false; sheetRoot.innerHTML = ''; } });
 
@@ -233,13 +234,14 @@ function renderMaquinas() {
   const xs = activas().map((m) => calc(m)).sort((a, b) => byName(a.m, b.m));
   const vend = state.maquinas.filter((m) => m.vendida).sort((a, b) => b.vendida.anio - a.vendida.anio || byName(a, b));
   $('#view').innerHTML = `
-    <p class="hint" style="margin:0 2px 10px">Pulsa <b>+ h</b> para sumar horas, o el total para corregirlo. Pulsa el nombre para ver o editar la máquina y añadir gastos.</p>
+    <p class="hint" style="margin:0 2px 10px">Pulsa <b>+ h</b> para apuntar horas, o el total para corregirlo. Pulsa el nombre para ver o editar la máquina y añadir gastos.</p>
     <ul class="list" id="maqList">${xs.map((x) => `
       <li class="mrow">
         <button class="info" data-act="ver" data-id="${x.m.id}"><div class="name">${esc(x.m.nombre)}</div><div class="sub">${eur(x.m.costeH)}/h · ${pctf(x.pct)} amortizado</div></button>
         <button class="hours" data-act="total" data-id="${x.m.id}" aria-label="Editar total de horas"><b>${nf(x.m.horas, 0, 1)}</b><small>h</small></button>
         <button class="plus" data-act="sumar" data-id="${x.m.id}" aria-label="Sumar horas">+ h</button>
       </li>`).join('')}</ul>
+    ${partesHTML()}
     ${vend.length ? `<details class="more"><summary>Vendidas (${vend.length})</summary><ul class="list" id="vendList" style="margin-top:8px">${vend.map((m) => { const x = calc(m); return `
       <li><button class="row" data-id="${m.id}">
         <div class="main"><div class="name">${esc(m.nombre)}</div><div class="sub">Compra ${m.anio} · ${eur0(m.compra)} → venta ${m.vendida.anio} · ${eur0(m.vendida.precio)}</div></div>
@@ -251,18 +253,51 @@ function renderMaquinas() {
     else if (b.dataset.act === 'total') openTotal(b.dataset.id);
     else openMaquina(b.dataset.id);
   };
+  const pl = $('#parList'); if (pl) pl.onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) openParte(b.dataset.id); };
+  const pm = $('#parMas'); if (pm) pm.onclick = () => { ui.parN += 30; renderMaquinas(); };
   const vl = $('#vendList'); if (vl) vl.onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) openVendida(b.dataset.id); };
 }
 
+/* Partes de horas (desde 1.4.0): cada «+ h» queda apuntado con su fecha y se puede corregir o borrar. */
+const ordenarPartes = (L) => [...L].sort((x, y) => y.fecha.localeCompare(x.fecha) || y.ts - x.ts);
+const filaParte = (p, conMaq = true) => `<li><button class="row" data-id="${p.id}"><div class="main"><div class="name">${conMaq ? esc(maqById(p.maq)?.nombre ?? '(borrada)') : fmtDate(p.fecha)}${VOZ(p)}</div><div class="sub">${[conMaq ? fmtDate(p.fecha) : '', p.nota ? esc(p.nota) : ''].filter(Boolean).join(' · ')}</div></div><div class="side"><b>${hrs2(p.horas)}</b></div></button></li>`;
+const hrs2 = (n) => nf(n, 0, 2) + ' h';
+function partesHTML() {
+  const L = ordenarPartes(state.partes);
+  if (!L.length) return '';
+  return `<h3 class="tit-par">Horas apuntadas</h3>
+    <ul class="list" id="parList">${L.slice(0, ui.parN).map((p) => filaParte(p)).join('')}</ul>
+    ${L.length > ui.parN ? '<div class="actions"><button class="btn" id="parMas">Ver más</button></div>' : ''}`;
+}
+function openParte(id) {
+  const p = state.partes.find((x) => x.id === id); if (!p) return;
+  const maqs = activas().sort(byName), fuera = !maqs.some((m) => m.id === p.maq);
+  const body = openSheet('Horas apuntadas', `
+    ${p.via === 'ia' ? '<p class="small" style="margin-top:0">🎙 Apuntado por voz.</p>' : ''}
+    <label class="fld"><span>Máquina</span><select id="pM">${fuera ? `<option value="${p.maq}" selected>${esc(maqById(p.maq)?.nombre ?? '(borrada)')}</option>` : ''}${maqs.map((m) => `<option value="${m.id}" ${m.id === p.maq ? 'selected' : ''}>${esc(m.nombre)}</option>`).join('')}</select></label>
+    <div class="grid2"><label class="fld"><span>Fecha</span><input id="pF" type="date" value="${p.fecha}" max="${todayISO()}"></label>${field('pH', 'Horas', fmtIn(p.horas, 2))}</div>
+    <label class="fld"><span>Nota</span><input id="pN" type="text" value="${esc(p.nota || '')}" autocomplete="off" placeholder="Opcional"></label>
+    <div class="actions two"><button class="btn danger" id="pDel">Borrar</button><button class="btn primary" id="pSave">Guardar</button></div>
+    <p class="hint" style="margin-top:10px">Al cambiarlo o borrarlo se recalculan el total de la máquina y su amortización.</p>`);
+  $('#pSave', body).onclick = () => {
+    const n = parseNum($('#pH', body).value), fecha = $('#pF', body).value;
+    if (!(n > 0)) return toast('Escribe las horas (mayor que 0)', true);
+    if (!fecha || fecha > todayISO()) return toast('Revisa la fecha', true);
+    if (commit((c) => { const x = c.partes.find((o) => o.id === id); if (!x) throw new Error('Ese parte ya no existe'); Object.assign(x, { maq: $('#pM', body).value, fecha, horas: round(n, 2), nota: $('#pN', body).value.trim() }); })) { closeSheet(); toast('Horas corregidas'); }
+  };
+  armDelete($('#pDel', body), () => { if (commit((c) => { c.partes = c.partes.filter((x) => x.id !== id); })) { closeSheet(); toast('Horas borradas'); } });
+}
 function openSumar(id) {
   const m = maqById(id); const x0 = calc(m);
   let v = '';
-  const body = openSheet('Sumar horas', `
+  const body = openSheet('Apuntar horas', `
     <div class="box"><div><span>${esc(m.nombre)}</span><b>${hrs(m.horas)}</b></div></div>
     <label class="fld"><span>Horas trabajadas</span><input id="hQ" type="text" inputmode="decimal" placeholder="0" autocomplete="off"></label>
     <div class="quick" id="hQuick">${[0.5, 1, 2, 3, 4, 6, 8].map((n) => `<button type="button" class="chip" data-n="${n}">${nf(n, 0, 1)}</button>`).join('')}</div>
+    <div class="grid2"><label class="fld"><span>Fecha</span><input id="hF" type="date" value="${todayISO()}" max="${todayISO()}"></label>
+    <label class="fld"><span>Nota</span><input id="hN" type="text" autocomplete="off" placeholder="Opcional"></label></div>
     <div class="box" id="hPrev"></div>
-    <div class="actions"><button class="btn primary" id="hSave">Sumar</button></div>`);
+    <div class="actions"><button class="btn primary" id="hSave">Apuntar</button></div>`);
   const q = $('#hQ', body), prev = $('#hPrev', body);
   const draw = () => {
     const n = parseNum(v);
@@ -275,7 +310,9 @@ function openSumar(id) {
   const save = () => {
     const n = parseNum(v);
     if (!(n > 0)) return toast('Escribe las horas a sumar (mayor que 0)', true);
-    if (commit((c) => { const mm = maqById(id, c); mm.horas = round(mm.horas + n, 2); })) { closeSheet(); toast(`+${hrs(n)} · ${m.nombre}`); }
+    const fecha = $('#hF', body).value;
+    if (!fecha || fecha > todayISO()) return toast('Revisa la fecha', true);
+    if (commit((c) => { c.partes.push({ id: uid(), ts: Date.now(), maq: id, fecha, horas: round(n, 2), nota: $('#hN', body).value.trim() }); })) { closeSheet(); toast(`+${hrs(n)} · ${m.nombre}`); }
   };
   $('#hSave', body).onclick = save;
   q.onkeydown = (e) => { if (e.key === 'Enter') save(); };
@@ -285,14 +322,14 @@ function openSumar(id) {
 function openTotal(id) {
   const m = maqById(id);
   const body = openSheet('Total de horas', `
-    <p class="small" style="margin-top:0">${esc(m.nombre)}. Son las horas desde que la compraste: las que cuentan para la amortización.</p>
+    <p class="small" style="margin-top:0">${esc(m.nombre)}. Son las horas desde que la compraste: las que cuentan para la amortización. Las horas apuntadas no se tocan: se ajusta el resto.</p>
     ${field('tH', 'Total de horas', fmtIn(m.horas, 2))}
     <div class="actions"><button class="btn primary" id="tSave">Guardar</button></div>`);
   const i = $('#tH', body);
   const save = () => {
     const n = parseNum(i.value);
     if (!(n >= 0)) return toast('Escribe un total válido', true);
-    if (commit((c) => { maqById(id, c).horas = round(n, 2); })) { closeSheet(); toast('Total actualizado: ' + hrs(n)); }
+    if (commit((c) => { maqById(id, c).h0 = round(n - JU.sumaPartes(c, id), 2); })) { closeSheet(); toast('Total actualizado: ' + hrs(n)); }
   };
   $('#tSave', body).onclick = save;
   i.onkeydown = (e) => { if (e.key === 'Enter') save(); };
@@ -301,7 +338,9 @@ function openTotal(id) {
 
 function openMaquina(id) {
   const isNew = !id;
-  const m = isNew ? { nombre: '', anio: thisYear(), compra: '', residual: '', g0: 0, horas: 0, costeH: '', subv: 0, horoOff: 0 } : maqById(id);
+  const m = isNew ? { nombre: '', anio: thisYear(), compra: '', residual: '', g0: 0, horas: 0, costeH: '', subv: 0, horoOff: 0, clase: 'apero' } : maqById(id);
+  let clase = m.clase;
+  const pars = isNew ? [] : ordenarPartes(state.partes.filter((p) => p.maq === id));
   const x = isNew ? null : calc(m);
   const recs = isNew ? [] : state.mants.filter((k) => k.maq === id).sort((a, b) => b.fecha.localeCompare(a.fecha) || b.ts - a.ts);
   const body = openSheet(isNew ? 'Máquina nueva' : m.nombre, `
@@ -319,8 +358,10 @@ function openMaquina(id) {
     <div class="actions"><button class="btn primary" id="mGasto">Añadir gasto o mejora</button></div>
     ${recs.length ? `<h3>Gastos y mantenimientos anotados</h3><ul class="list" id="mRecs">${recs.slice(0, 6).map((k) => `
       <li><button class="row" data-id="${k.id}"><div class="main"><div class="name">${esc(k.tipo)}</div><div class="sub">${fmtDate(k.fecha)}${k.desc ? ' · ' + esc(k.desc) : ''}</div></div><div class="side"><b>${eur(k.coste || 0)}</b></div></button></li>`).join('')}</ul>` : ''}
+    ${pars.length ? `<h3>Horas apuntadas</h3><ul class="list" id="mPars">${pars.slice(0, 6).map((p) => filaParte(p, false)).join('')}</ul>` : ''}
     <h3>Datos de la máquina</h3>`}
     <label class="fld"><span>Nombre</span><input id="mN" type="text" value="${esc(m.nombre)}" autocomplete="off"></label>
+    <div class="fld"><span>Cómo trabaja</span><div class="chips wrap" id="mCl">${[['tractor', 'Es un tractor'], ['apero', 'Va con un tractor'], ['suelta', 'Va sola']].map(([v, t]) => `<button type="button" class="chip" data-v="${v}" aria-pressed="${clase === v}">${t}</button>`).join('')}</div></div>
     <div class="grid2">
       ${field('mA', 'Año de compra', m.anio, { mode: 'numeric' })}
       ${field('mCH', 'Coste por hora €', fmtIn(m.costeH))}
@@ -340,6 +381,8 @@ function openMaquina(id) {
     ${recs.length ? '<p class="hint" style="margin-top:10px">Solo se pueden borrar máquinas sin mantenimientos anotados. Si la vendiste, márcala como vendida.</p>' : ''}`}`);
 
   const val = (sel) => $(sel, body).value;
+  $('#mCl', body).onclick = (e) => { const b = e.target.closest('[data-v]'); if (!b) return; clase = b.dataset.v; body.querySelectorAll('#mCl .chip').forEach((x) => x.setAttribute('aria-pressed', x === b)); };
+  const mp = $('#mPars', body); if (mp) mp.onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) reopen(() => openParte(b.dataset.id)); };
   $('#mSave', body).onclick = () => {
     const nombre = val('#mN').trim();
     if (!nombre) return toast('Escribe el nombre', true);
@@ -356,8 +399,8 @@ function openMaquina(id) {
     if (isNew) { horas = val('#mH').trim() ? parseNum(val('#mH')) : 0; if (!(horas >= 0)) return toast('Revisa las horas', true); }
     else { horo = parseNum(val('#mHo')); if (!(horo >= 0)) return toast('Revisa el horómetro', true); }
     const ok = commit((c) => {
-      const data = { nombre, anio, compra: round(compra, 2), residual: round(residual, 2), costeH: round(costeH, 4), subv: round(subv, 2), g0: round(g0, 2) };
-      if (isNew) c.maquinas.push({ id: 'm' + uid().slice(0, 8), ...data, horas: round(horas, 2), horoOff: 0, vendida: null });
+      const data = { nombre, clase, anio, compra: round(compra, 2), residual: round(residual, 2), costeH: round(costeH, 4), subv: round(subv, 2), g0: round(g0, 2) };
+      if (isNew) c.maquinas.push({ id: 'm' + uid().slice(0, 8), ...data, h0: round(horas, 2), horas: round(horas, 2), horoOff: 0, vendida: null });
       else { const mm = maqById(id, c); Object.assign(mm, data); mm.horoOff = round(horo - mm.horas, 2); }
     });
     if (ok) { closeSheet(); toast(isNew ? 'Máquina añadida' : 'Máquina actualizada'); }
@@ -366,7 +409,7 @@ function openMaquina(id) {
   $('#mGasto', body).onclick = () => { closeSheet(); setTimeout(() => openMantForm(null, id), 30); };
   const rl = $('#mRecs', body); if (rl) rl.onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) { closeSheet(); setTimeout(() => openMantForm(state.mants.find((k) => k.id === b.dataset.id)), 30); } };
   $('#mSell', body).onclick = () => { closeSheet(); setTimeout(() => openVender(id), 30); };
-  if (!recs.length) armDelete($('#mDel', body), () => { if (commit((c) => { c.maquinas = c.maquinas.filter((o) => o.id !== id); })) { closeSheet(); toast('Máquina borrada'); } });
+  if (!recs.length) armDelete($('#mDel', body), () => { if (commit((c) => { c.maquinas = c.maquinas.filter((o) => o.id !== id); c.partes = c.partes.filter((p) => p.maq !== id); })) { closeSheet(); toast('Máquina borrada'); } });
 }
 
 function openVender(id) {
@@ -543,7 +586,7 @@ function renderTrabajos() {
     const x = calcT(t);
     html += `<li class="trow">
       <button class="top2" data-id="${t.id}">
-        <div class="main"><div class="name">${esc(t.cliente)}</div><div class="sub">${fmtDate(t.fecha)}${t.desc ? ' · ' + esc(t.desc) : ''}</div></div>
+        <div class="main"><div class="name">${esc(t.cliente)}${VOZ(t)}</div><div class="sub">${fmtDate(t.fecha)}${t.desc ? ' · ' + esc(t.desc) : ''}</div></div>
         <div class="side"><div class="big">${eur(x.importe)}</div><div class="sub">${hrs(t.horas)} × ${eur(t.precioH)}</div></div>
       </button>
       <div class="foot"><span>Beneficio <b class="${x.beneficio < 0 ? 'neg' : ''}">${eur(x.beneficio)}</b> · ${pctf(x.pct)}</span>
@@ -689,7 +732,9 @@ function terminarTarea(c, id, fecha = todayISO()) {
   c.hechas.push({ id: t.id, cat: t.cat, texto: t.texto, maq: t.maq || '', cliente: t.cliente || '', mid: t.mid || '', prioridad: t.prioridad, limite: t.limite || '', horas: t.horas || 0, creada: t.creada || '', hecha: fecha });
   if (t.repetir) {
     const base = t.limite || fecha;
-    c.tareas.push({ ...t, id: uid(), ts: Date.now(), creada: todayISO(), mant: null, limite: sumarMeses(base, Number(t.repetir)) });
+    // El id sale de la tarea y su fecha: si dos aparatos la cierran a la vez, no salen dos
+    const limite = sumarMeses(base, Number(t.repetir)), sig = t.id.split('~')[0] + '~' + limite;
+    if (!c.tareas.some((x) => x.id === sig)) c.tareas.push({ ...t, id: sig, ts: Date.now(), creada: todayISO(), mant: null, limite });
   }
   return t;
 }
@@ -736,7 +781,7 @@ function renderOrg() {
       if (g !== g0) { g0 = g; html += `<li class="day sem${g === -1 ? ' neg' : ''}">${GRUPOS[g]}${g >= 0 && g <= 2 ? ' · hasta el domingo ' + fechaCorta(domingoEn(g)) : ''} <span>· ${L.filter((x) => grupoSemana(x) === g).length}</span></li>`; }
       const m = t.maq ? maqById(t.maq) : null;
       html += `<li><button class="row tarea prio-${t.prioridad.toLowerCase()}${vencida(t) ? ' venc' : ''}" data-id="${t.id}">
-        <div class="main"><div class="name">${ICONO_CAT[t.cat] || ''} ${esc(t.texto)}</div>
+        <div class="main"><div class="name">${ICONO_CAT[t.cat] || ''} ${esc(t.texto)}${VOZ(t)}</div>
           <div class="sub"><span class="pill prio">${t.prioridad}</span>${esc([t.cat, m ? m.nombre : '', t.cliente].filter(Boolean).join(' · '))}${t.repetir ? ' · 🔁' : ''}</div></div>
         <div class="side"><div class="lim${vencida(t) ? ' neg' : ''}">${esc(semanaTxt(t))}</div><div class="sub">${t.horas > 0 ? hrs(t.horas) : ''}</div></div>
       </button></li>`;
@@ -824,9 +869,9 @@ function openTarea(orig, pre = {}) {
   draw();
 }
 
-/* ---------- Copia automática en Google Sheets ----------
-   La app envía el estado completo al receptor (Apps Script). La hoja es un espejo de un solo sentido:
-   sin conexión queda "pendiente" y se envía al volver la conexión. */
+/* ---------- Copia común en Google Sheets (en los dos sentidos desde la 1.4.0) ----------
+   La pestaña oculta _copia es la copia común de tus aparatos y de lo que apuntas por voz. La app la baja, la junta
+   con lo suyo (juntar.js) y la sube con las pestañas al día. Sin conexión se sigue apuntando y se junta al volver. */
 let sync = { url: '', clave: '', enabled: false, dirty: false, lastOk: null, lastError: '' };
 let syncRev = 0, syncTimer = null, syncRetry = null, syncRunning = false;
 const syncOn = () => !!(sync.enabled && sync.url && sync.clave);
@@ -877,6 +922,7 @@ function syncPayload() {
     { nombre: 'Maquinaria', cabecera: ['Máquina', 'Año', 'Valor compra (€)', 'Valor residual (€)', 'Gastos (€)', 'Subvención (€)', 'Horas', 'Coste/hora (€)', 'V. amortizado (€)', 'V. pendiente (€)', '% Amortizado', 'Horómetro (h)', 'Excedente (€)'], filas: maq, formatos: [null, '0', EUR, EUR, EUR, EUR, H, EUR, EUR, EUR, P, H, EUR], fechas: [] },
     { nombre: 'Vendidas', cabecera: ['Máquina', 'Año compra', 'V. compra (€)', 'Gastos (€)', 'V. amortizado (€)', 'Año venta', 'V. venta (€)', 'Resultado venta (€)'], filas: vend, formatos: [null, '0', EUR, EUR, EUR, '0', EUR, EUR], fechas: [] },
     { nombre: 'Mantenimientos', cabecera: ['Fecha', 'Máquina', 'Tipo', 'Horómetro (h)', 'Descripción', 'Coste (€)', 'Próx. cambio (h)', 'Taller/Operario', 'Estado', 'Notas'], filas: mants, formatos: ['dd/mm/yyyy', null, null, H, null, EUR, H, null, null, null], fechas: [0] },
+    { nombre: 'Horas', cabecera: ['Fecha', 'Máquina', 'Horas', 'Nota', 'Apuntado', 'ID parte'], filas: [...state.partes].sort((x, y) => x.fecha.localeCompare(y.fecha) || x.ts - y.ts).map((p) => [p.fecha, maqById(p.maq)?.nombre ?? '(borrada)', p.horas, p.nota || '', p.via === 'ia' ? 'Voz' : 'App', p.id]), formatos: ['dd/mm/yyyy', null, '#,##0.00', null, null, null], fechas: [0] },
     { nombre: 'Trabajos externos', cabecera: ['Fecha', 'Cliente', 'ID cliente', 'Descripción', 'Horas', 'Amortización/h (€)', 'Otros gastos (€)', 'Precio/h (€)', 'Importe (€)', 'Beneficio (€)', '% Beneficio', 'Cobro'], filas: trab, formatos: ['dd/mm/yyyy', null, null, null, H, EUR, EUR, EUR, EUR, EUR, P, null], fechas: [0] },
   ];
   const nomMaq = (id) => (id ? maqById(id)?.nombre ?? '(borrada)' : '');
@@ -891,16 +937,67 @@ function syncPayload() {
   const cal = state.tareas.filter((t) => t.limite).map((t) => ({ id: t.id, cat: t.cat, prioridad: t.prioridad, texto: t.texto, maquina: nomMaq(t.maq), cliente: t.cliente || '', horas: t.horas || 0, limite: t.limite }));
   return { tablas, estado: JSON.stringify(state), version: APP_VERSION, cal };
 }
+let ultimoRemoto = null; // huella de la última copia vista en la hoja
+/* Junta lo que llega de la hoja con lo de este aparato. Devuelve { n, forzar }. */
+function recibir(txt, fecha) {
+  if (!txt) return { n: 0, forzar: false };
+  let r;
+  try { r = JSON.parse(txt); } catch (_) {
+    if (JU.virgen(state)) throw new Error('La copia de la hoja está dañada');
+    ultimoRemoto = null; return { n: 0, forzar: true, rehecha: true }; // se rehace con lo de este aparato
+  }
+  if (!validState(r)) throw new Error('La copia de la hoja no es de AgroServicios');
+  const vieja = !(r.v >= 4), voz = !!r.ia;
+  r = migrate(r);
+  if (vieja) {
+    // Copia de la 1.3 (un solo sentido). Si la mandó este aparato, lo de aquí es lo bueno y completo.
+    const mia = sync.lastOk && Math.abs(new Date(sync.lastOk) - new Date(fecha)) < 5 * 60000;
+    if (mia && !JU.virgen(state)) { ultimoRemoto = null; return { n: 0, forzar: true }; }
+    JU.prepararSellos(r, 2);
+  }
+  let nuevo, n;
+  if (JU.virgen(state) && !JU.virgen(r)) { nuevo = structuredClone(r); delete nuevo.ia; n = 1; }
+  else ({ st: nuevo, n } = JU.fusionar(state, r));
+  ultimoRemoto = JU.huella(r);
+  if (JU.huella(nuevo) !== JU.huella(state)) {
+    state = nuevo; prevSnap = structuredClone(state);
+    cerrarSolas(state); JU.recalcular(state); JU.sellar(prevSnap, state, Date.now()); prevSnap = structuredClone(state);
+    guardarLocal(); renderAll();
+  }
+  return { n, forzar: voz || vieja, voz };
+}
+const errSync = (r, def) => (r.error === 'clave' ? 'La clave no coincide con la del script' : (r.error || def));
 async function runSync() {
   if (!syncOn() || syncRunning) return;
   if (!navigator.onLine) { renderSyncStatus(); return; }
-  syncRunning = true; const rev = syncRev; renderSyncStatus();
+  syncRunning = true; const rev0 = syncRev; renderSyncStatus();
   try {
-    const r = await callScript('sincronizar', syncPayload());
-    if (!r.ok) throw new Error(r.error === 'clave' ? 'La clave no coincide con la del script' : (r.error || 'Error del receptor'));
-    sync.lastOk = new Date().toISOString(); sync.lastError = '';
-    sync.cal = r.calendario || { viejo: true };
-    if (syncRev === rev) sync.dirty = false;
+    const b = await callScript('bajar');
+    if (!b.ok && /desconocida/.test(b.error || '')) { // script de antes de la 1.4.0: se envía como siempre
+      sync.viejo = true;
+      const r = await callScript('sincronizar', syncPayload());
+      if (!r.ok) throw new Error(errSync(r, 'Error del receptor'));
+      sync.lastOk = new Date().toISOString(); sync.lastError = ''; sync.cal = r.calendario || { viejo: true };
+      if (syncRev === rev0) sync.dirty = false;
+      return;
+    }
+    if (!b.ok) throw new Error(errSync(b, 'No se pudo leer la hoja'));
+    sync.viejo = false;
+    let base = Number(b.rev) || 0;
+    const primera = !sync.lastPull;
+    let q = recibir(b.estado, b.fecha), forzar = q.forzar || !base; // sin revisión: la copia aún es de un solo sentido
+    if (q.rehecha) toast('La copia de la hoja estaba dañada: se ha rehecho con lo de este aparato', true);
+    else if (q.n && !primera) toast((q.voz ? '🎙 ' : '') + (q.n === 1 ? '1 cambio recibido' : q.n + ' cambios recibidos'));
+    sync.lastPull = new Date().toISOString();
+    for (let i = 0; i < 4 && !JU.virgen(state) && (forzar || JU.huella(state) !== ultimoRemoto); i++) {
+      const env = structuredClone(state), hu = JU.huella(env);
+      const p = await callScript('subir', { base, ...syncPayload() });
+      if (p.ok) { base = Number(p.rev) || base + 1; ultimoRemoto = hu; forzar = false; sync.lastOk = new Date().toISOString(); sync.cal = p.calendario || { viejo: true }; continue; }
+      if (p.conflicto) { q = recibir(p.estado, p.fecha); forzar = q.forzar; base = Number(p.rev) || 0; continue; }
+      throw new Error(errSync(p, 'No se pudo enviar a la hoja'));
+    }
+    sync.rev = base; sync.lastError = '';
+    sync.dirty = !JU.virgen(state) && (forzar || JU.huella(state) !== ultimoRemoto);
   } catch (e) {
     sync.lastError = e.message || String(e); sync.dirty = true;
     clearTimeout(syncRetry); syncRetry = setTimeout(() => runSync(), 60000);
@@ -919,10 +1016,11 @@ function ago(iso) {
 }
 function syncStatusText() {
   if (!syncOn()) return '';
-  if (syncRunning) return '☁ Enviando a Google Sheets…';
-  if (sync.lastError) return '☁ No se pudo enviar: ' + sync.lastError;
+  if (syncRunning) return '☁ Juntando con la hoja…';
+  if (sync.lastError) return '☁ Sin juntar: ' + sync.lastError;
+  if (sync.viejo) return '☁ Hoja al día · ' + ago(sync.lastOk) + ' · falta actualizar el script';
   if (sync.dirty) return navigator.onLine ? '☁ Pendiente de enviar…' : '☁ Pendiente de enviar (sin conexión)';
-  return '☁ Hoja al día · ' + ago(sync.lastOk);
+  return '☁ Al día · ' + ago(sync.lastPull || sync.lastOk);
 }
 function renderSyncStatus() {
   const el = $('#syncStatus'); if (el) { el.textContent = syncStatusText(); el.hidden = !syncOn(); }
@@ -938,18 +1036,23 @@ function calStatusText() {
 }
 function validState(s) { return s && Array.isArray(s.maquinas) && Array.isArray(s.mants) && Array.isArray(s.trabajos) && s.settings; }
 const stateInfo = (s) => `${s.maquinas.filter((m) => !m.vendida).length} máquinas, ${s.mants.length} mantenimientos, ${s.trabajos.length} trabajos y ${(s.tareas || []).length} tareas`;
+const copiar = async (t) => { try { await navigator.clipboard.writeText(t); toast('Copiado'); } catch (_) { toast('No se pudo copiar: mantenlo pulsado', true); } };
 
 function drawSync(box) {
   if (syncOn()) {
     box.innerHTML = `
       <p class="small" id="syncLine">${esc(syncStatusText())}</p>
       <p class="small" id="calLine">${esc(calStatusText())}</p>
-      <p class="small">Cada cambio se envía solo a tu hoja de Google (pestañas Resumen, Maquinaria, Vendidas, Mantenimientos, Trabajos externos, Tareas y Tareas hechas) y las tareas con fecha al calendario «AgroServicios». Sin conexión se queda pendiente y se envía al volver.</p>
+      <p class="small">La hoja es la copia común de tu móvil, tu tablet y lo que apuntas por voz: cada cambio se junta solo. También escribe las pestañas de la hoja y el calendario «AgroServicios». Sin conexión se queda pendiente.</p>
+      <details class="more"><summary>Datos para otro aparato</summary><p class="hint">Escribe esta dirección y esta clave en el otro aparato (Ajustes → Copia en Google Sheets).</p>
+        <label class="fld"><span>Dirección</span><input id="syUv" type="text" readonly value="${esc(sync.url)}"></label><label class="fld"><span>Clave</span><input id="syKv" type="text" readonly value="${esc(sync.clave)}"></label>
+        <div class="actions two"><button class="btn" id="syCu">Copiar dirección</button><button class="btn" id="syCk">Copiar clave</button></div></details>
       <div class="actions">
         <button class="btn primary" id="syNow">Sincronizar ahora</button>
-        <button class="btn" id="syRes">Restaurar desde la hoja</button>
+        <button class="btn" id="syRes">Volver a la copia de la hoja</button>
         <button class="btn danger" id="syOff">Desactivar</button>
       </div>`;
+    $('#syCu', box).onclick = () => copiar(sync.url); $('#syCk', box).onclick = () => copiar(sync.clave);
     $('#syNow', box).onclick = () => { if (!navigator.onLine) return toast('Sin conexión: se enviará al volver', true); sync.lastError = ''; markDirty(); clearTimeout(syncTimer); runSync(); };
     $('#syRes', box).onclick = async () => {
       try {
@@ -957,14 +1060,15 @@ function drawSync(box) {
         if (!est.ok || !est.estado) throw new Error(est.error === 'sin copia' ? 'La hoja todavía no tiene copia' : (est.error || 'No se pudo leer la copia'));
         const s = JSON.parse(est.estado);
         if (!validState(s)) throw new Error('La copia de la hoja no es válida');
-        if (!confirm(`Se reemplazarán los datos de este móvil por los de la hoja (${stateInfo(s)}, copia ${ago(est.fecha)}). ¿Continuar?`)) return;
-        state = migrate(s); await persist(); closeSheet(); renderAll(); toast('Restaurado desde la hoja');
+        if (!confirm(`Se descarta lo de este aparato que no esté en la hoja y se queda con la copia común (${stateInfo(s)}, copia ${ago(est.fecha)}). ¿Continuar?`)) return;
+        state = migrate(s); JU.prepararSellos(state, 2); delete state.ia; prevSnap = structuredClone(state);
+        await guardarLocal(); markDirty(); closeSheet(); renderAll(); toast('Listo: igual que la hoja');
       } catch (e) { toast(e.message || 'No se pudo restaurar', true); }
     };
     $('#syOff', box).onclick = () => { sync.enabled = false; sync.dirty = false; sync.lastError = ''; saveSync(); renderSyncStatus(); drawSync(box); toast('Copia automática desactivada'); };
   } else {
     box.innerHTML = `
-      <p class="small">Envía automáticamente todo a una hoja de Google Sheets de tu Drive (copia de seguridad y datos para consultar). Necesita configurar una vez el script de Google que se explica en el README.</p>
+      <p class="small">La hoja de Google es la copia común de tus aparatos y de lo que apuntas por voz. En un aparato nuevo, pon la misma dirección y clave que en el móvil (allí: Ajustes → Datos para otro aparato).</p>
       <label class="fld"><span>Dirección del script (termina en /exec)</span><input id="syU" type="url" value="${esc(sync.url)}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off"></label>
       <label class="fld"><span>Clave</span><input id="syK" type="password" value="${esc(sync.clave)}" autocomplete="off"></label>
       <div class="actions"><button class="btn primary" id="syOn">Probar y activar</button></div>`;
@@ -980,24 +1084,8 @@ async function activateSync(url, clave, box) {
   try {
     const ping = await callScript('ping');
     if (!ping.ok) throw new Error(ping.error === 'clave' ? 'La clave no coincide con la del script' : (ping.error || 'El receptor no responde'));
-    const est = await callScript('estado');
-    if (est.ok && est.estado) {
-      // La hoja ya tiene una copia (por ejemplo, de otro móvil): hay que decidir qué manda.
-      let info = null; try { info = JSON.parse(est.estado); } catch (_) { /* nada */ }
-      const okInfo = info && validState(info);
-      box.innerHTML = `
-        <p><b>La hoja ya contiene una copia</b> (${okInfo ? stateInfo(info) : 'datos'}, ${ago(est.fecha)}).</p>
-        <p class="small">Si este móvil es nuevo, usa la copia de la hoja. Si lo de este móvil es lo correcto, sobrescribe la hoja.</p>
-        <div class="actions">
-          <button class="btn primary" id="syUse" ${okInfo ? '' : 'disabled'}>Usar la copia de la hoja en este móvil</button>
-          <button class="btn" id="syOver">Sobrescribir la hoja con los datos de este móvil</button>
-          <button class="btn" id="syCan">Cancelar</button>
-        </div>`;
-      $('#syUse', box).onclick = async () => { state = migrate(info); await persist(); renderAll(); finish(); };
-      $('#syOver', box).onclick = finish;
-      $('#syCan', box).onclick = () => { sync = prev; drawSync(box); };
-      return;
-    }
+    // Si la hoja ya tiene copia, se junta con lo de este aparato (uno vacío se queda con la de la hoja)
+    sync.lastPull = null; sync.lastOk = null; ultimoRemoto = null;
     finish();
   } catch (e) { sync = prev; toast(e.message || 'No se pudo conectar', true); }
 }
@@ -1227,11 +1315,11 @@ function openSettings() {
     <h3 style="margin-top:4px">Maestros (clientes)</h3>
     <div id="mxBox"></div>
     <div class="sep"></div>
-    <h3>Copia automática en Google Sheets</h3>
+    <h3>Copia en Google Sheets</h3>
     <div id="syncBox"></div>
     <div class="sep"></div>
     <h3>Copia de seguridad en fichero</h3>
-    <p class="small">Los datos viven en este móvil. Puedes guardar un fichero con todo (por ejemplo en Drive o WhatsApp).${state.settings.lastBackup ? ` Última copia: ${new Date(state.settings.lastBackup).toLocaleString('es-ES')}.` : ' Aún no has hecho ninguna.'}</p>
+    <p class="small">Puedes guardar un fichero con todo (por ejemplo en Drive o WhatsApp).${state.settings.lastBackup ? ` Última copia: ${new Date(state.settings.lastBackup).toLocaleString('es-ES')}.` : ' Aún no has hecho ninguna.'}</p>
     <div class="actions">
       <button class="btn primary" id="sBk">Guardar copia / compartir</button>
       <label class="btn" style="display:grid;place-items:center;cursor:pointer">Restaurar desde fichero<input id="sRs" type="file" accept="application/json,.json" hidden></label>
@@ -1247,8 +1335,10 @@ function openSettings() {
       const j = JSON.parse(await file.text());
       const s = j && j.state;
       if (!validState(s)) throw new Error('El fichero no es una copia de AgroServicios');
-      if (!confirm(`Se reemplazarán todos los datos actuales por los de la copia (${stateInfo(s)}). ¿Continuar?`)) return;
-      state = migrate(s); await persist(); closeSheet(); renderAll(); toast('Copia restaurada');
+      if (!confirm(`Se reemplazarán todos los datos actuales por los de la copia (${stateInfo(s)})${syncOn() ? ', también en tus otros aparatos' : ''}. ¿Continuar?`)) return;
+      const nueva = migrate(s); delete nueva.ia;
+      state = JU.adoptar(state, nueva, Date.now()); prevSnap = structuredClone(state); // lo restaurado manda en todos los aparatos
+      await persist(); closeSheet(); renderAll(); toast('Copia restaurada');
     } catch (err) { toast(err.message || 'No se pudo leer la copia', true); }
     e.target.value = '';
   };
@@ -1317,21 +1407,22 @@ async function init() {
   await loadMx();
   $('#syncStatus').onclick = openSettings;
   $('#mxStatus').onclick = () => openEnlace();
-  window.addEventListener('online', () => { if (sync.dirty) runSync(); else renderSyncStatus(); });
+  window.addEventListener('online', () => { renderSyncStatus(); runSync(); });
   window.addEventListener('offline', renderSyncStatus);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { if (sync.dirty) runSync(); if (state) { renderAll(); refreshMx({ auto: true }); } } });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { if (state) { renderAll(); refreshMx({ auto: true }); runSync(); } } });
   setInterval(renderSyncStatus, 60000);
+  setInterval(() => { if (document.visibilityState === 'visible') runSync(); }, 3 * 60000);
   try {
     let s = await dbGet('state');
     if (!s) { s = emptyState(); await dbSet('state', s); }
-    else if (s.v !== 3) { s = migrate(s); await dbSet('state', s); }
-    state = s;
+    else { const antes = s.v; s = migrate(s); JU.prepararSellos(s, 1); if (antes !== 4) await dbSet('state', s); }
+    state = s; prevSnap = structuredClone(state);
   } catch (e) {
-    state = emptyState();
+    state = emptyState(); prevSnap = structuredClone(state);
     toast('Este navegador no permite guardar datos: lo que anotes se perderá al cerrar', true);
   }
   renderAll();
-  if (syncOn() && sync.dirty) setTimeout(runSync, 1500);
+  if (syncOn()) setTimeout(runSync, 600);
   if (mxOn()) setTimeout(() => refreshMx({ auto: true }), 2500);
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

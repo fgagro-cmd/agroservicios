@@ -288,3 +288,12 @@ details.more summary { cursor: pointer; font-weight: 600; color: var(--muted); f
 .aviso-copia-txt span { font-size: 13px; color: var(--muted); }
 .aviso-copia-btns { display: flex; gap: 8px; flex: 0 0 auto; }
 .aviso-copia-btns .btn { height: 40px; font-size: 14px; border-radius: 12px; padding: 0 14px; }
+
+/* Partes de horas y tablet (1.4.0) */
+.tit-par { margin: 20px 2px 8px; font-size: 15px; }
+@media (min-width: 760px) {
+  body, .tabs { max-width: 1040px; }
+  .fab { right: calc(50% - min(50%, 520px) + 16px); }
+  #view .list { grid-template-columns: 1fr 1fr; align-items: start; }
+  #view .list > .day { grid-column: 1 / -1; }
+}
