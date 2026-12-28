@@ -2,7 +2,7 @@
 /* AgroServicios — horas, coste y amortización de la maquinaria, mantenimientos y trabajos externos.
    Todo se guarda en el propio móvil (IndexedDB) y funciona sin conexión. */
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 const TIPOS_MANT = ['Revisión general', 'Cambio de aceite', 'Filtros', 'Reparación', 'Mejora', 'Neumáticos', 'Otros'];
 
 /* ---------- Utilidades ---------- */
